@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 
+	log "github.com/hashicorp/go-hclog"
 	"github.com/mitchellh/mapstructure"
 	"golang.org/x/oauth2"
 )
@@ -36,6 +37,13 @@ const (
 	// infinite loops caused by a circular or malformed Link header.
 	maxOktaPages = 200
 )
+
+// ErrOktaCrossOriginNextLink is returned when an Okta rel="next" Link
+// points at a host that is neither the configured org_url host nor a
+// regional Okta host in the same registrable domain suffix. Pagination
+// terminates without issuing any request to the untrusted destination,
+// so the SSWS admin token cannot be exfiltrated through a rewritten Link.
+var ErrOktaCrossOriginNextLink = errors.New("okta next link is not same-origin with org_url; refusing to send the API token")
 
 // OktaProvider returns the full set of Okta groups a user belongs to
 // when Okta has truncated the id-token's groups claim. When fetch_groups
@@ -231,7 +239,7 @@ func (o *OktaProvider) FetchGroups(ctx context.Context, b *jwtAuthBackend, allCl
 		client = c
 	}
 
-	groups, err := o.getOktaGroups(ctx, client, userID)
+	groups, err := o.getOktaGroups(ctx, client, b.Logger(), userID)
 	if err != nil {
 		return nil, fmt.Errorf("unable to fetch groups from Okta API: %w", err)
 	}
@@ -285,12 +293,157 @@ func (o *OktaProvider) applyGroupsFilter(b *jwtAuthBackend, list []interface{}) 
 	return out
 }
 
+// oktaPagingClient is a constrained HTTP client for Okta admin-API
+// pagination. Only the first request URL is derived from org_url;
+// every subsequent rel="next" URL must survive an explicit
+// scheme/host allow-list check before a request carrying the SSWS
+// admin token is issued. This prevents a tampered Link header (for
+// example one rewritten by a TLS-inspecting middlebox that holds a
+// trusted enterprise CA) from steering the token at an attacker host.
+type oktaPagingClient struct {
+	httpClient *http.Client
+	logger     log.Logger
+
+	orgScheme string
+	orgHost   string
+	// orgLabel is the first DNS label of the org host (the tenant
+	// name, e.g. "example" in example.okta.com).
+	orgLabel string
+	// orgDomainSuffix is the org host with its first DNS label
+	// removed, with a leading dot (e.g. ".okta.com").
+	orgDomainSuffix string
+
+	// crossOriginJumps counts rel="next" links rejected for pointing
+	// outside the org origin. Kept separate from the page counter so
+	// repeated injection attempts are visible in the warning logs.
+	crossOriginJumps int
+}
+
+// newOktaPagingClient builds a paging client bound to the configured
+// org origin. orgURL is expected to be the validated
+// scheme://host-only value produced by Initialize.
+func newOktaPagingClient(httpClient *http.Client, logger log.Logger, orgURL string) (*oktaPagingClient, error) {
+	u, err := url.Parse(orgURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid org_url: %w", err)
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return nil, errors.New("org_url must include scheme and host")
+	}
+	return &oktaPagingClient{
+		httpClient:      httpClient,
+		logger:          logger,
+		orgScheme:       u.Scheme,
+		orgHost:         u.Hostname(),
+		orgLabel:        firstDNSLabel(u.Hostname()),
+		orgDomainSuffix: oktaDomainSuffix(u.Hostname()),
+	}, nil
+}
+
+// firstDNSLabel returns the label before the first dot (or the whole
+// host when it has no dot).
+func firstDNSLabel(host string) string {
+	if idx := strings.Index(host, "."); idx >= 0 {
+		return host[:idx]
+	}
+	return host
+}
+
+// oktaDomainSuffix returns "." plus the org host with its first DNS
+// label removed. A host with fewer than two labels has no suffix and
+// returns "", which restricts pagination to exact host matches only.
+func oktaDomainSuffix(host string) string {
+	idx := strings.Index(host, ".")
+	if idx < 0 {
+		return ""
+	}
+	return host[idx:]
+}
+
+// isAllowedNextLink reports whether a rel="next" URL may receive a
+// request authenticated with the SSWS token. The URL must be absolute,
+// use the org's scheme, carry no userinfo, and match one of:
+//
+//   - the exact org host;
+//   - a host sharing the org's registrable domain suffix (regional
+//     subdomains such as cell1.example.trex.cloud.okta.com);
+//   - a host whose first label is the tenant name and whose remaining
+//     labels form an Okta-style regional sibling domain (for example
+//     example.okta-emea.com next to example.okta.com). The shared
+//     tenant label keeps an unrelated *.okta-emea.com tenant out.
+//
+// An exact-host check alone would break pagination for cross-region
+// tenants whose next links carry a regional suffix; a plain suffix
+// check would admit every tenant on a shared Okta domain, so the
+// sibling rule additionally requires the tenant label.
+func (c *oktaPagingClient) isAllowedNextLink(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || !u.IsAbs() {
+		return false
+	}
+	if u.Scheme != c.orgScheme {
+		return false
+	}
+	if u.User != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host == c.orgHost {
+		return true
+	}
+	if c.orgDomainSuffix != "" && strings.HasSuffix(host, c.orgDomainSuffix) {
+		return true
+	}
+	return c.orgLabel != "" && firstDNSLabel(host) == c.orgLabel &&
+		isOktaRegionalSibling(c.orgDomainSuffix, oktaDomainSuffix(host))
+}
+
+// isOktaRegionalSibling reports whether nextSuffix is an Okta regional
+// variant of the org's registrable suffix. Okta regional hosts replace
+// the "okta" label with a hyphenated region marker (okta-emea,
+// okta-preview, ...); the public suffix (.com) and the label count
+// must match so unrelated domains cannot pass.
+func isOktaRegionalSibling(orgSuffix, nextSuffix string) bool {
+	if orgSuffix == "" || nextSuffix == "" || orgSuffix == nextSuffix {
+		return false
+	}
+	orgParts := strings.Split(strings.TrimPrefix(orgSuffix, "."), ".")
+	nextParts := strings.Split(strings.TrimPrefix(nextSuffix, "."), ".")
+	if len(orgParts) != len(nextParts) {
+		return false
+	}
+	for i := range orgParts {
+		if i == 0 {
+			if !strings.HasPrefix(nextParts[0], orgParts[0]+"-") {
+				return false
+			}
+			continue
+		}
+		if orgParts[i] != nextParts[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // getOktaGroups fetches every group the named user belongs to from
 // /api/v1/users/{userID}/groups, following RFC 5988 Link-header
-// pagination. Authenticated with the configured admin API token.
-// ctx is the login request context; cancellation and deadlines are propagated
-// to every HTTP request.
-func (o *OktaProvider) getOktaGroups(ctx context.Context, client *http.Client, userID string) ([]interface{}, error) {
+// pagination through the constrained oktaPagingClient. The first
+// request is built exclusively from org_url; each later hop is
+// validated against the org origin before the admin token is attached.
+// ctx is the login request context; cancellation and deadlines are
+// propagated to every HTTP request.
+func (o *OktaProvider) getOktaGroups(ctx context.Context, httpClient *http.Client, logger log.Logger, userID string) ([]interface{}, error) {
+	if logger == nil {
+		logger = log.NewNullLogger()
+	}
+	paging, err := newOktaPagingClient(httpClient, logger, o.config.OrgURL)
+	if err != nil {
+		return nil, err
+	}
+
+	// Only the initial request URL is derived from org_url; Link
+	// headers never get to introduce a new base URL without validation.
 	next := strings.TrimRight(o.config.OrgURL, "/") + fmt.Sprintf(oktaUserGroupsPathFmt, url.PathEscape(userID))
 
 	var all []interface{}
@@ -305,7 +458,7 @@ func (o *OktaProvider) getOktaGroups(ctx context.Context, client *http.Client, u
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Authorization", "SSWS "+o.config.APIToken)
 
-		res, err := client.Do(req)
+		res, err := paging.httpClient.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("unable to call Okta API: %w", err)
 		}
@@ -318,16 +471,23 @@ func (o *OktaProvider) getOktaGroups(ctx context.Context, client *http.Client, u
 			return nil, fmt.Errorf("okta api returned %d: %s", res.StatusCode, string(body))
 		}
 
-		var page []oktaGroup
-		if err := json.Unmarshal(body, &page); err != nil {
+		var pageGroups []oktaGroup
+		if err := json.Unmarshal(body, &pageGroups); err != nil {
 			return nil, fmt.Errorf("unable to decode Okta API response: %w", err)
 		}
-		for _, g := range page {
+		for _, g := range pageGroups {
 			if g.Profile.Name != "" {
 				all = append(all, g.Profile.Name)
 			}
 		}
+
 		next = nextLink(res.Header.Values("Link"))
+		if next != "" && !paging.isAllowedNextLink(next) {
+			paging.crossOriginJumps++
+			paging.logger.Warn("rejected Okta pagination link whose target is outside the org origin; API token was not sent",
+				"rejected_url", next, "org_url", o.config.OrgURL, "cross_origin_jumps", paging.crossOriginJumps)
+			return nil, fmt.Errorf("%w: next link target %q", ErrOktaCrossOriginNextLink, next)
+		}
 	}
 
 	return all, nil

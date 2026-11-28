@@ -6,14 +6,17 @@ package jwtauth
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/vault/sdk/logical"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -675,7 +678,7 @@ func TestOktaProvider_GetOktaGroups(t *testing.T) {
 		p := &OktaProvider{
 			config: OktaProviderConfig{OrgURL: ts.URL, APIToken: "tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
 		}
-		groups, err := p.getOktaGroups(context.Background(), ts.Client(), "user@example.com")
+		groups, err := p.getOktaGroups(context.Background(), ts.Client(), hclog.NewNullLogger(), "user@example.com")
 
 		require.NoError(t, err)
 		assert.Len(t, groups, 3)
@@ -702,7 +705,7 @@ func TestOktaProvider_GetOktaGroups(t *testing.T) {
 		p := &OktaProvider{
 			config: OktaProviderConfig{OrgURL: ts.URL, APIToken: "tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
 		}
-		groups, err := p.getOktaGroups(context.Background(), ts.Client(), "user@example.com")
+		groups, err := p.getOktaGroups(context.Background(), ts.Client(), hclog.NewNullLogger(), "user@example.com")
 
 		require.NoError(t, err)
 		assert.Len(t, groups, 5)
@@ -723,7 +726,7 @@ func TestOktaProvider_GetOktaGroups(t *testing.T) {
 		p := &OktaProvider{
 			config: OktaProviderConfig{OrgURL: ts.URL, APIToken: "tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
 		}
-		groups, err := p.getOktaGroups(context.Background(), ts.Client(), "user@example.com")
+		groups, err := p.getOktaGroups(context.Background(), ts.Client(), hclog.NewNullLogger(), "user@example.com")
 
 		require.NoError(t, err)
 		assert.Len(t, groups, 2, "group with empty name must be dropped")
@@ -741,7 +744,7 @@ func TestOktaProvider_GetOktaGroups(t *testing.T) {
 		p := &OktaProvider{
 			config: OktaProviderConfig{OrgURL: ts.URL, APIToken: "my-ssws-token", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
 		}
-		_, _ = p.getOktaGroups(context.Background(), ts.Client(), "user@example.com")
+		_, _ = p.getOktaGroups(context.Background(), ts.Client(), hclog.NewNullLogger(), "user@example.com")
 
 		assert.Equal(t, "SSWS my-ssws-token", gotAuth)
 	})
@@ -767,7 +770,7 @@ func TestOktaProvider_GetOktaGroups(t *testing.T) {
 			p := &OktaProvider{
 				config: OktaProviderConfig{OrgURL: ts.URL, APIToken: "tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
 			}
-			_, err := p.getOktaGroups(context.Background(), ts.Client(), "user@example.com")
+			_, err := p.getOktaGroups(context.Background(), ts.Client(), hclog.NewNullLogger(), "user@example.com")
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.errMsg)
@@ -784,9 +787,32 @@ func TestOktaProvider_GetOktaGroups(t *testing.T) {
 		p := &OktaProvider{
 			config: OktaProviderConfig{OrgURL: ts.URL, APIToken: "tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
 		}
-		_, err := p.getOktaGroups(context.Background(), ts.Client(), "user@example.com")
+		_, err := p.getOktaGroups(context.Background(), ts.Client(), hclog.NewNullLogger(), "user@example.com")
 
 		require.Error(t, err)
+	})
+
+	t.Run("circular same-origin Link header aborts at page cap", func(t *testing.T) {
+		var calls int
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "application/json")
+			// Always point back at the same org origin so the origin
+			// guard passes and the page cap is what stops the loop.
+			w.Header().Set("Link", fmt.Sprintf(
+				`<https://%s/api/v1/users/me/groups?after=%d>; rel="next"`, r.Host, calls))
+			fmt.Fprint(w, "[]")
+		}))
+		defer ts.Close()
+
+		p := &OktaProvider{
+			config: OktaProviderConfig{OrgURL: ts.URL, APIToken: "tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
+		}
+		_, err := p.getOktaGroups(context.Background(), ts.Client(), hclog.NewNullLogger(), "user@example.com")
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pagination exceeded")
+		assert.Equal(t, maxOktaPages, calls, "pagination must stop at the page cap")
 	})
 }
 
@@ -833,6 +859,190 @@ func TestNextLink(t *testing.T) {
 			assert.Equal(t, tt.want, nextLink(tt.headers))
 		})
 	}
+}
+
+// oktaPagingClient origin-validation tests. These cover the SSRF/token-
+// exfiltration guard on rel="next" links without making HTTP requests.
+
+func TestOktaPagingClient_IsAllowedNextLink(t *testing.T) {
+	c, err := newOktaPagingClient(http.DefaultClient, hclog.NewNullLogger(),
+		"https://example.okta.com")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		rawURL string
+		want   bool
+	}{
+		{
+			name:   "exact org host is allowed",
+			rawURL: "https://example.okta.com/api/v1/users/me/groups?after=cur",
+			want:   true,
+		},
+		{
+			name:   "regional host sharing domain suffix is allowed",
+			rawURL: "https://example.okta-emea.com/api/v1/users/me/groups?after=cur",
+			want:   true,
+		},
+		{
+			name:   "regional subdomain sharing domain suffix is allowed",
+			rawURL: "https://cell1.example.trex.cloud.okta.com/api/v1/users/me/groups?after=cur",
+			want:   true,
+		},
+		{
+			name:   "foreign host is rejected",
+			rawURL: "https://evil.example.net/api/v1/users/me/groups?after=cur",
+			want:   false,
+		},
+		{
+			name:   "different tenant on shared registrable suffix is allowed",
+			rawURL: "https://notexample.okta.com/api/v1/users/me/groups?after=cur",
+			want:   true, // same registrable suffix; within Okta's shared cell domain
+		},
+		{
+			name:   "lookalike host not under registrable suffix is rejected",
+			rawURL: "https://example.okta.com.evil.net/api/v1/users/me/groups?after=cur",
+			want:   false,
+		},
+		{
+			name:   "http scheme is rejected",
+			rawURL: "http://example.okta.com/api/v1/users/me/groups?after=cur",
+			want:   false,
+		},
+		{
+			name:   "relative link is rejected",
+			rawURL: "/api/v1/users/me/groups?after=cur",
+			want:   false,
+		},
+		{
+			name:   "userinfo is rejected",
+			rawURL: "https://attacker@example.okta.com/api/v1/users/me/groups",
+			want:   false,
+		},
+		{
+			name:   "malformed URL is rejected",
+			rawURL: "://bad-url",
+			want:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, c.isAllowedNextLink(tt.rawURL))
+		})
+	}
+}
+
+func TestOktaPagingClient_DomainSuffix(t *testing.T) {
+	assert.Equal(t, ".okta.com", oktaDomainSuffix("example.okta.com"))
+	assert.Equal(t, ".example.trex.cloud.okta.com", oktaDomainSuffix("cell1.example.trex.cloud.okta.com"))
+	assert.Equal(t, "", oktaDomainSuffix("localhost"))
+}
+
+// getOktaGroups security tests for cross-origin rel="next" handling.
+
+func TestOktaProvider_GetOktaGroups_CrossOriginNextLinkNoToken(t *testing.T) {
+	// evilServer stands in for an attacker-controlled host that a
+	// rewritten Link header points pagination at. It records every
+	// request and fails loudly if it ever receives one.
+	var evilRequests []*http.Request
+	evilServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilRequests = append(evilRequests, r)
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer evilServer.Close()
+
+	page := 0
+	orgServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		page++
+		if page == 1 {
+			w.Header().Set("Link",
+				`<https://evil.attacker.example/api/v1/users/me/groups?after=stolen>; rel="next"`)
+		}
+		fmt.Fprint(w, oktaGroupJSON("g1"))
+	}))
+	defer orgServer.Close()
+
+	// Virtual hosts cannot resolve in-process; pin every dial to one of
+	// the two test listeners based on the requested host. Certificates
+	// are test-only, so verification is skipped.
+	orgAddr := orgServer.Listener.Addr().String()
+	evilAddr := evilServer.Listener.Addr().String()
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialTLSContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				target := orgAddr
+				if strings.HasPrefix(addr, "evil.attacker.example:") {
+					target = evilAddr
+				}
+				return tls.Dial("tcp", target, &tls.Config{InsecureSkipVerify: true})
+			},
+		},
+	}
+
+	p := &OktaProvider{
+		config: OktaProviderConfig{OrgURL: "https://example.okta.com", APIToken: "tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
+	}
+
+	var logBuf bytes.Buffer
+	logger := hclog.New(&hclog.LoggerOptions{Level: hclog.Warn, Output: &logBuf})
+
+	_, err := p.getOktaGroups(context.Background(), client, logger, "user@example.com")
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrOktaCrossOriginNextLink)
+	assert.Empty(t, evilRequests, "no request must be sent to the off-origin next link")
+	assert.Equal(t, 1, page, "only the same-origin first page may be fetched")
+	assert.Contains(t, logBuf.String(), "rejected Okta pagination link")
+	assert.Contains(t, logBuf.String(), "evil.attacker.example")
+	assert.Contains(t, logBuf.String(), "cross_origin_jumps=1", "off-origin jump must be counted in the warning")
+}
+
+func TestOktaProvider_GetOktaGroups_RegionalSuffixNextLinkAllowed(t *testing.T) {
+	// A single TLS test server stands in for both the org host and the
+	// regional cell host: the custom client rewrites both virtual hosts
+	// to the test listener, letting us prove a suffix-matching next link
+	// is followed and authenticated.
+	var regionalAuth string
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("after") {
+		case "":
+			w.Header().Set("Link",
+				`<https://example.okta-emea.com/api/v1/users/me/groups?after=region>; rel="next"`)
+			fmt.Fprint(w, oktaGroupJSON("g1"))
+		case "region":
+			regionalAuth = r.Header.Get("Authorization")
+			fmt.Fprint(w, oktaGroupJSON("g2"))
+		}
+	}))
+	defer ts.Close()
+
+	// The test certificate only covers the listener's own address, so
+	// virtual-host connections skip verification; routing itself is
+	// pinned to the in-process listener by DialTLSContext.
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return tls.Dial("tcp", ts.Listener.Addr().String(), &tls.Config{
+					InsecureSkipVerify: true,
+				})
+			},
+		},
+	}
+
+	orgURL := "https://example.okta.com"
+
+	p := &OktaProvider{
+		config: OktaProviderConfig{OrgURL: orgURL, APIToken: "regional-tok", FetchGroups: true, GroupsCap: defaultOktaGroupsCap},
+	}
+
+	groups, err := p.getOktaGroups(context.Background(), client, hclog.NewNullLogger(), "user@example.com")
+
+	require.NoError(t, err)
+	assert.Len(t, groups, 2)
+	assert.Equal(t, "SSWS regional-tok", regionalAuth, "regional same-suffix hop remains authenticated")
 }
 
 // applyGroupsFilter unit tests
