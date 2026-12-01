@@ -219,6 +219,38 @@ func TestJWKSCache_GetCachedKids_ImmutableCopy(t *testing.T) {
 	assert.Contains(t, kids2, "key-2")
 }
 
+// TestJWKSCache_IssuerBoundKeySetRejectsMismatch verifies the post-selection
+// issuer assertion on the key set itself.
+func TestJWKSCache_IssuerBoundKeySetRejectsMismatch(t *testing.T) {
+	srv := newMockJWKSServer(t, []string{"shared-key"})
+	defer srv.server.Close()
+
+	cert, err := srv.getTLSCert()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	keySet, err := jwt.NewJSONWebKeySet(ctx, srv.server.URL, cert)
+	require.NoError(t, err)
+
+	caCtx, err := createCAContext(ctx, cert)
+	require.NoError(t, err)
+
+	cache := NewJWKSCache(srv.server.URL, keySet, caCtx, "https://tenant-b.example.com/")
+
+	cl := sqjwt.Claims{
+		Subject:   "testuser",
+		Issuer:    "https://tenant-a.example.com/",
+		NotBefore: sqjwt.NewNumericDate(time.Now().Add(-5 * time.Second)),
+		Audience:  sqjwt.Audience{"https://vault.plugin.auth.jwt.test"},
+	}
+
+	token, _ := getTestJWT(t, ecdsaPrivKey, cl, struct{}{}, "shared-key")
+
+	_, err = cache.GetKeySet().VerifySignature(ctx, token)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid issuer")
+}
+
 // TestMultiJWKS_EndToEnd_Authentication tests complete MultiJWKS login flow
 func TestMultiJWKS_EndToEnd_Authentication(t *testing.T) {
 	// Create 3 mock JWKS servers with different kids
@@ -357,6 +389,120 @@ func TestMultiJWKS_EndToEnd_Authentication(t *testing.T) {
 
 	// Log for debugging
 	t.Logf("Request counts after login - srv1: %d, srv2: %d, srv3: %d", srv1Count, srv2Count, srv3Count)
+}
+
+// TestMultiJWKS_IssuerBoundLogin verifies that a token can only use the JWKS
+// pair whose configured issuer matches the token's iss claim.
+func TestMultiJWKS_IssuerBoundLogin(t *testing.T) {
+	const (
+		tenantIssuer   = "https://tenant.example.com/"
+		attackerIssuer = "https://attacker.example.com/"
+	)
+
+	tests := []struct {
+		name    string
+		issuer  string
+		wantErr bool
+	}{
+		{
+			name:   "matching issuer",
+			issuer: tenantIssuer,
+		},
+		{
+			name:    "mismatched issuer",
+			issuer:  attackerIssuer,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newMockJWKSServer(t, []string{"shared-key"})
+			defer srv.server.Close()
+
+			cert, err := srv.getTLSCert()
+			require.NoError(t, err)
+
+			b, storage := getBackend(t)
+
+			configData := map[string]interface{}{
+				"jwks_pairs": []interface{}{
+					map[string]interface{}{
+						"jwks_url":    srv.server.URL,
+						"jwks_ca_pem": cert,
+						"issuer":      tenantIssuer,
+					},
+				},
+			}
+
+			req := &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      configPath,
+				Storage:   storage,
+				Data:      configData,
+			}
+
+			resp, err := b.HandleRequest(context.Background(), req)
+			require.NoError(t, err)
+			require.False(t, resp != nil && resp.IsError())
+
+			roleData := map[string]interface{}{
+				"role_type":       "jwt",
+				"bound_audiences": "https://vault.plugin.auth.jwt.test",
+				"user_claim":      "https://vault/user",
+				"policies":        "test",
+			}
+
+			req = &logical.Request{
+				Operation: logical.CreateOperation,
+				Path:      "role/test-role",
+				Storage:   storage,
+				Data:      roleData,
+			}
+
+			resp, err = b.HandleRequest(context.Background(), req)
+			require.NoError(t, err)
+			require.False(t, resp != nil && resp.IsError())
+
+			cl := sqjwt.Claims{
+				Subject:   "testuser",
+				Issuer:    tt.issuer,
+				NotBefore: sqjwt.NewNumericDate(time.Now().Add(-5 * time.Second)),
+				Audience:  sqjwt.Audience{"https://vault.plugin.auth.jwt.test"},
+			}
+
+			privateCl := struct {
+				User string `json:"https://vault/user"`
+			}{"jeff"}
+
+			jwtData, _ := getTestJWT(t, ecdsaPrivKey, cl, privateCl, "shared-key")
+
+			req = &logical.Request{
+				Operation: logical.UpdateOperation,
+				Path:      "login",
+				Storage:   storage,
+				Data: map[string]interface{}{
+					"role": "test-role",
+					"jwt":  jwtData,
+				},
+				Connection: &logical.Connection{RemoteAddr: "127.0.0.1"},
+			}
+
+			resp, err = b.HandleRequest(context.Background(), req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+
+			if tt.wantErr {
+				require.True(t, resp.IsError(), "expected issuer mismatch to fail login")
+				assert.Contains(t, resp.Error().Error(), "issuer")
+				return
+			}
+
+			require.False(t, resp.IsError(), "login failed: %v", resp.Error())
+			require.NotNil(t, resp.Auth)
+			assert.Equal(t, "jeff", resp.Auth.Alias.Name)
+		})
+	}
 }
 
 // TestMultiJWKS_TwoPhase_ColdCache tests behavior when kid not in cache

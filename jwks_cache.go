@@ -5,10 +5,12 @@ package jwtauth
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 // JWKSCache maintains a lightweight kid to KeySet cache for efficient lookup.
 type JWKSCache struct {
 	jwksURL string
+	issuer  string
 	keySet  jwt.KeySet // The KeySet for this JWKS URL
 	ctx     context.Context
 
@@ -38,13 +41,18 @@ type inflight struct {
 
 // NewJWKSCache creates a new JWKS cache for the given URL.
 // The ctx parameter should contain an HTTP client configured with CA certs (from createCAContext).
-func NewJWKSCache(jwksURL string, keySet jwt.KeySet, ctx context.Context) *JWKSCache {
-	return &JWKSCache{
+// An optional issuer binds tokens verified with this cache to a specific "iss" value.
+func NewJWKSCache(jwksURL string, keySet jwt.KeySet, ctx context.Context, issuer ...string) *JWKSCache {
+	ksc := &JWKSCache{
 		jwksURL:    jwksURL,
 		keySet:     keySet,
 		ctx:        ctx,
 		cachedKids: []string{},
 	}
+	if len(issuer) > 0 && issuer[0] != "" {
+		ksc.issuer = issuer[0]
+	}
+	return ksc
 }
 
 // GetCachedKids returns the currently cached key IDs without making an HTTP request.
@@ -61,7 +69,64 @@ func (ksc *JWKSCache) GetCachedKids() []string {
 
 // GetKeySet returns the KeySet for signature verification.
 func (ksc *JWKSCache) GetKeySet() jwt.KeySet {
+	if ksc.issuer != "" {
+		if _, ok := ksc.keySet.(*issuerBoundKeySet); !ok {
+			return &issuerBoundKeySet{KeySet: ksc.keySet, issuer: ksc.issuer}
+		}
+	}
 	return ksc.keySet
+}
+
+// GetIssuer returns the issuer bound to this JWKS pair, if any.
+func (ksc *JWKSCache) GetIssuer() string {
+	return ksc.issuer
+}
+
+// issuerContextKey carries the unverified "iss" value from a login request to
+// the MultiJWKS KeySetSearcher. The value is only used to select a key set; the
+// selected key set re-validates it against the pair's configured issuer after
+// the token signature has been verified.
+type issuerContextKey struct{}
+
+func withJWTIssuer(ctx context.Context, issuer string) context.Context {
+	if issuer == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, issuerContextKey{}, issuer)
+}
+
+func jwtIssuerFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	issuer, _ := ctx.Value(issuerContextKey{}).(string)
+	return issuer
+}
+
+// jwtIssuerFromToken extracts the "iss" claim without verifying the token. It
+// is only a lookup hint; signature verification and the pair issuer assertion
+// still happen before any claims are trusted.
+func jwtIssuerFromToken(token string) (string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", fmt.Errorf("token is not a compact JWT")
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return "", fmt.Errorf("failed to decode token payload: %w", err)
+		}
+	}
+
+	var claims map[string]interface{}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return "", fmt.Errorf("failed to decode token claims: %w", err)
+	}
+
+	issuer, _ := claims["iss"].(string)
+	return issuer, nil
 }
 
 // RefreshKeys fetches key IDs from the remote JWKS endpoint and updates the kid cache.
@@ -169,9 +234,14 @@ func (ksc *JWKSCache) GetJWKSURL() string {
 // Phase 1: Check all caches for the requested kid
 // Phase 2: If not found, refresh all caches in parallel and retry
 // This enables fast lookups when caches are warm while handling cache misses efficiently.
-func (b *jwtAuthBackend) findKeySetByKid(ctx context.Context, keyID string) (jwt.KeySet, error) {
+func (b *jwtAuthBackend) findKeySetByKid(ctx context.Context, keyID string, issuer ...string) (jwt.KeySet, error) {
 	if keyID == "" {
 		return nil, fmt.Errorf("keyID must not be empty")
+	}
+
+	expectedIssuer := jwtIssuerFromContext(ctx)
+	if len(issuer) > 0 {
+		expectedIssuer = issuer[0]
 	}
 
 	// Safely snapshot the jwksCaches slice to prevent race with reset()
@@ -184,7 +254,7 @@ func (b *jwtAuthBackend) findKeySetByKid(ctx context.Context, keyID string) (jwt
 	}
 
 	// check if cache already has this kid
-	keySet := findKeySetWithKid(caches, keyID)
+	keySet := findKeySetWithKid(caches, keyID, expectedIssuer)
 	if keySet != nil {
 		return keySet, nil
 	}
@@ -196,29 +266,83 @@ func (b *jwtAuthBackend) findKeySetByKid(ctx context.Context, keyID string) (jwt
 		return nil, err
 	}
 
-	keySet = findKeySetWithKid(caches, keyID)
+	keySet = findKeySetWithKid(caches, keyID, expectedIssuer)
 	if keySet != nil {
 		return keySet, nil
 	}
 
 	// Kid still not found after refresh
+	if expectedIssuer != "" {
+		return nil, fmt.Errorf("no key found with kid %s and issuer %s in any JWKS endpoint", keyID, expectedIssuer)
+	}
 	return nil, fmt.Errorf("no key found with kid %s in any JWKS endpoint", keyID)
 }
 
 // findKeySetWithKid performs a lightweight kid lookup across all caches.
 // Returns the KeySet that contains the kid, or nil if not found.
-func findKeySetWithKid(caches []*JWKSCache, keyID string) jwt.KeySet {
+// When an issuer is provided, a cache bound to that issuer takes precedence.
+// An unbound cache is used as a legacy fallback only if no other cache claims
+// the kid with a different issuer.
+func findKeySetWithKid(caches []*JWKSCache, keyID string, issuer ...string) jwt.KeySet {
+	expectedIssuer := ""
+	if len(issuer) > 0 {
+		expectedIssuer = issuer[0]
+	}
+
+	var legacyKeySet jwt.KeySet
+	var issuerMismatch bool
+
 	for _, cache := range caches {
 		kids := cache.GetCachedKids()
 
 		for _, kid := range kids {
 			if kid == keyID {
-				return cache.GetKeySet()
+				if expectedIssuer == "" {
+					return cache.GetKeySet()
+				}
+				switch cache.GetIssuer() {
+				case expectedIssuer:
+					return cache.GetKeySet()
+				case "":
+					if legacyKeySet == nil {
+						legacyKeySet = cache.GetKeySet()
+					}
+				default:
+					issuerMismatch = true
+				}
 			}
 		}
 	}
 
+	if expectedIssuer != "" && !issuerMismatch {
+		return legacyKeySet
+	}
+
 	return nil
+}
+
+// issuerBoundKeySet asserts that the verified token's "iss" claim matches the
+// issuer configured for the JWKS pair that supplied its signing key.
+type issuerBoundKeySet struct {
+	jwt.KeySet
+	issuer string
+}
+
+func (ks *issuerBoundKeySet) VerifySignature(ctx context.Context, token string) (map[string]interface{}, error) {
+	claims, err := ks.KeySet.VerifySignature(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	if ks.issuer == "" {
+		return claims, nil
+	}
+
+	issuer, _ := claims["iss"].(string)
+	if issuer != ks.issuer {
+		return nil, fmt.Errorf("invalid issuer (iss) claim: expected %q, got %q", ks.issuer, issuer)
+	}
+
+	return claims, nil
 }
 
 // refreshAllKeySetCaches refreshes kid metadata for all JWKS URLs in parallel.
@@ -271,7 +395,7 @@ func (b *jwtAuthBackend) initializeKeySetCaches(pairs []*JWKSPair) error {
 		}
 
 		// cache is just a lightweight kid to KeySet
-		ksc := NewJWKSCache(p.JWKSUrl, keySet, caCtx)
+		ksc := NewJWKSCache(p.JWKSUrl, keySet, caCtx, p.Issuer)
 		b.jwksCaches = append(b.jwksCaches, ksc)
 	}
 	return nil

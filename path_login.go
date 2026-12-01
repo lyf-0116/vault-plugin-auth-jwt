@@ -156,7 +156,18 @@ func (b *jwtAuthBackend) pathLogin(ctx context.Context, req *logical.Request, d 
 	}
 
 	// Validate the JWT by verifying its signature and asserting expected claims values
-	allClaims, err := validator.Validate(ctx, token, expected)
+	validationCtx := ctx
+	if config.authType() == MultiJWKS {
+		// cap's KeySetSearcher only receives the kid, so carry the token's
+		// issuer through the context to select the matching JWKS pair. The
+		// selected key set asserts the issuer again after signature verification.
+		issuer, err := jwtIssuerFromToken(token)
+		if err != nil {
+			return logical.ErrorResponse("error parsing token issuer: %s", err.Error()), nil
+		}
+		validationCtx = withJWTIssuer(ctx, issuer)
+	}
+	allClaims, err := validator.Validate(validationCtx, token, expected)
 	if err != nil {
 		return logical.ErrorResponse("error validating token: %s", err.Error()), nil
 	}

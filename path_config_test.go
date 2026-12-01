@@ -197,16 +197,24 @@ func TestConfig_JWKS_Write_Invalid(t *testing.T) {
 	}
 }
 
-func TestConfig_JWKS_Write_BoundIssuer_Invalid(t *testing.T) {
+func TestConfig_JWKS_Write_BoundIssuer_Valid(t *testing.T) {
 	b, storage := getBackend(t)
 
-	// Create a config with invalid jwks_pairs and bound issuer combination
+	srv := newMockJWKSServer(t, []string{"key-1"})
+	defer srv.server.Close()
+
+	cert, err := srv.getTLSCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// bound_issuer is now allowed alongside jwks_pairs, and each pair can
+	// additionally carry its own issuer.
 	data := map[string]interface{}{
 		"jwks_url":    "",
 		"jwks_ca_pem": "",
 		"jwks_pairs": []interface{}{
-			map[string]interface{}{"jwks_url": "https://www.foobar.com/certs", "jwks_ca_pem": "cert"},
-			map[string]interface{}{"jwks_url": "https://www.barbaz.com/certs", "jwks_ca_pem": "cert2"},
+			map[string]interface{}{"jwks_url": srv.server.URL, "jwks_ca_pem": cert, "issuer": "https://tenant-a.example.com/"},
 		},
 		"oidc_discovery_url":     "",
 		"oidc_discovery_ca_pem":  "",
@@ -214,7 +222,7 @@ func TestConfig_JWKS_Write_BoundIssuer_Invalid(t *testing.T) {
 		"default_role":           "",
 		"jwt_validation_pubkeys": []string{},
 		"jwt_supported_algs":     []string{},
-		"bound_issuer":           "foobar",
+		"bound_issuer":           "https://tenant-a.example.com/",
 	}
 
 	req := &logical.Request{
@@ -228,11 +236,23 @@ func TestConfig_JWKS_Write_BoundIssuer_Invalid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp == nil || !resp.IsError() {
-		t.Fatal("expected error")
+	if resp != nil && resp.IsError() {
+		t.Fatalf("unexpected error: %v", resp.Error())
 	}
-	if !strings.HasPrefix(resp.Error().Error(), "Bound issuer is not supported for use with 'jwks_pairs'") {
-		t.Fatalf("got unexpected error: %v", resp.Error())
+
+	conf, err := b.(*jwtAuthBackend).config(context.Background(), storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs, err := NewJWKSPairsConfig(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 1 {
+		t.Fatalf("expected 1 pair, got %d", len(pairs))
+	}
+	if pairs[0].Issuer != "https://tenant-a.example.com/" {
+		t.Fatalf("unexpected pair issuer: %q", pairs[0].Issuer)
 	}
 }
 
